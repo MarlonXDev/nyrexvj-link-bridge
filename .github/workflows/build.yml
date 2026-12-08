@@ -77,7 +77,7 @@ jobs:
 
   release:
     needs: build
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
@@ -89,18 +89,35 @@ jobs:
           path: artifacts
           merge-multiple: true
 
-      - name: Source archive and checksums
+      - name: Decide the release
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          version=${GITHUB_REF#refs/tags/v}
-          name=nyrexvj-link-bridge-$version-source
+          version=$(sed -n 's/^project(NyrexVJLinkBridge VERSION \([0-9.]*\).*/\1/p' CMakeLists.txt)
+          tag=v$version
+          if gh release view "$tag" > /dev/null 2>&1; then
+            echo "Release $tag exists already"
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Source archive and checksums
+        if: steps.plan.outputs.publish == 'true'
+        run: |
+          name=nyrexvj-link-bridge-${{ steps.plan.outputs.version }}-source
           tar --exclude=.git --exclude=artifacts --transform "s,^\.,$name," -czf "artifacts/$name.tar.gz" .
           cd artifacts
           sha256sum *.zip *.tar.gz > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Release
+        if: steps.plan.outputs.publish == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          tag=${GITHUB_REF#refs/tags/}
-          gh release create "$tag" artifacts/* --title "nyrexvj-link-bridge ${tag#v}" --notes "Ableton Link bridge for NyrexVJ, GPL-2.0-or-later. The source archive contains this repository, the Ableton Link SDK 4.1.1 and asio at exactly the built version. Check the downloads against SHA256SUMS.txt."
+          tag=${{ steps.plan.outputs.tag }}
+          gh release create "$tag" artifacts/* --target "$GITHUB_SHA" --title "nyrexvj-link-bridge ${tag#v}" --notes "Ableton Link bridge for NyrexVJ, GPL-2.0-or-later. The source archive contains this repository, the Ableton Link SDK 4.1.1 and asio at exactly the built version. Check the downloads against SHA256SUMS.txt."
