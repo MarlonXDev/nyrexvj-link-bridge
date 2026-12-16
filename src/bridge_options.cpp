@@ -128,7 +128,11 @@ std::string usageText() {
            "  --license       print the licence notice and exit\n"
            "  --help          print this text and exit\n"
            "\n"
-           "Nothing is sent to the Link session unless --allow-tempo or --start-stop is given.\n";
+           "Nothing is sent to the Link session unless --allow-tempo or --start-stop is given.\n"
+           "\n"
+           "When the environment variable NYREXVJ_LINK_BRIDGE_TOKEN holds 64 hexadecimal digits,\n"
+           "only a client that sends this access token gets states and may change anything.\n"
+           "NyrexVJ sets it when it starts the bridge.\n";
 }
 
 }

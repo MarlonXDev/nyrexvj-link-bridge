@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -584,6 +585,71 @@ void testPortInUse() {
     CHECK(!third.start(error));
 }
 
+void testAccessToken() {
+    ServerOptions options;
+    options.allowTempo = true;
+    std::uint8_t raw[NVJ_LINK_IPC_AUTH_BYTES];
+    CHECK(nvj_link_ipc_parse_token("00112233445566778899aabbccddeeff00112233445566778899AABBCCDDEEFF", raw));
+    CHECK(!nvj_link_ipc_parse_token("0011", raw));
+    CHECK(!nvj_link_ipc_parse_token("zz112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", raw));
+    options.token.assign(reinterpret_cast<const char*>(raw), sizeof(raw));
+    std::uint8_t wrong[NVJ_LINK_IPC_AUTH_BYTES];
+    std::memcpy(wrong, raw, sizeof(wrong));
+    wrong[31] ^= 0x01u;
+    CHECK(nvj_link_ipc_same_token(raw, raw, sizeof(raw)));
+    CHECK(!nvj_link_ipc_same_token(raw, wrong, sizeof(raw)));
+    Rig rig(options);
+
+    TestClient noToken;
+    CHECK(noToken.connect(rig.server->port()));
+    Received hello;
+    CHECK(noToken.waitForFrame(NVJ_LINK_IPC_HELLO, 2.0, hello));
+    NvjLinkIpcHello decoded;
+    CHECK(nvj_link_ipc_decode_hello(hello.payload.data(), hello.payload.size(), &decoded));
+    CHECK((decoded.caps & NVJ_LINK_IPC_CAP_AUTH) != 0u);
+    CHECK(noToken.sendHello(4.0));
+    CHECK(noToken.sendDouble(NVJ_LINK_IPC_REQUEST_TEMPO, 133.0));
+    std::vector<Received> early = noToken.collect(0.3);
+    for (const Received& frame : early) {
+        CHECK(frame.type != NVJ_LINK_IPC_STATE);
+    }
+    CHECK(rig.backend.tempoCalls() == 0);
+    Received goodbye;
+    CHECK(noToken.waitForFrame(NVJ_LINK_IPC_GOODBYE, 3.0, goodbye));
+    CHECK(goodbye.payload.size() == 2 && nvj_link_ipc_get_u16(goodbye.payload.data()) == NVJ_LINK_IPC_GOODBYE_UNAUTHORIZED);
+
+    TestClient bad;
+    CHECK(bad.connect(rig.server->port()));
+    CHECK(bad.waitForFrame(NVJ_LINK_IPC_HELLO, 2.0, hello));
+    CHECK(bad.sendHello(4.0));
+    CHECK(bad.send(NVJ_LINK_IPC_AUTH, wrong, NVJ_LINK_IPC_AUTH_BYTES));
+    CHECK(bad.waitForFrame(NVJ_LINK_IPC_GOODBYE, 2.0, goodbye));
+    CHECK(nvj_link_ipc_get_u16(goodbye.payload.data()) == NVJ_LINK_IPC_GOODBYE_UNAUTHORIZED);
+    CHECK(bad.waitForClose(1.0));
+    CHECK(rig.server->stats().authFailures.load() >= 2);
+
+    TestClient squatter;
+    CHECK(squatter.connect(rig.server->port()));
+    CHECK(squatter.waitForFrame(NVJ_LINK_IPC_HELLO, 2.0, hello));
+    TestClient good;
+    CHECK(good.connect(rig.server->port()));
+    CHECK(good.waitForFrame(NVJ_LINK_IPC_HELLO, 2.0, hello));
+    CHECK(rig.server->stats().replacedUnauthorized.load() >= 1);
+    CHECK(good.sendHello(4.0));
+    CHECK(good.send(NVJ_LINK_IPC_AUTH, raw, NVJ_LINK_IPC_AUTH_BYTES));
+    Received state;
+    CHECK(good.waitForFrame(NVJ_LINK_IPC_STATE, 2.0, state));
+    CHECK(good.sendDouble(NVJ_LINK_IPC_REQUEST_TEMPO, 133.0));
+    CHECK(waitUntil([&]() { return rig.backend.tempoCalls() == 1; }, 1.0));
+    CHECK(rig.server->stats().authorized.load() == 1);
+
+    TestClient late;
+    CHECK(late.connect(rig.server->port()));
+    CHECK(late.waitForFrame(NVJ_LINK_IPC_GOODBYE, 2.0, goodbye));
+    CHECK(nvj_link_ipc_get_u16(goodbye.payload.data()) == NVJ_LINK_IPC_GOODBYE_BUSY);
+    CHECK(good.waitForFrame(NVJ_LINK_IPC_STATE, 1.0, state));
+}
+
 void testLoopbackOnly() {
     Rig rig;
     std::string where;
@@ -627,6 +693,7 @@ int main() {
     testStopAndRestart();
     testPortInUse();
     testLoopbackOnly();
+    testAccessToken();
     std::printf("link_bridge_server_test: %d checks, %d failed\n", gChecks, gFailures);
     return gFailures == 0 ? 0 : 1;
 }

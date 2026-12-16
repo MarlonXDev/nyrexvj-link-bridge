@@ -32,6 +32,10 @@
 #include <unistd.h>
 #endif
 
+#ifndef LINK_BRIDGE_VERSION
+#define LINK_BRIDGE_VERSION "0"
+#endif
+
 namespace linkbridge {
 
 namespace {
@@ -103,6 +107,7 @@ struct Client {
     std::vector<std::uint8_t> out;
     std::uint32_t sequence = 0;
     bool gotHello = false;
+    bool authorized = false;
     double quantum = 4.0;
     Clock::time_point accepted;
     Clock::time_point lastRx;
@@ -131,6 +136,14 @@ struct BridgeServer::Impl {
 
     Impl(LinkBackend& backendRef, ServerOptions optionsValue, std::function<void(const std::string&)> logValue) : backend(backendRef), options(std::move(optionsValue)), log(std::move(logValue)) {}
 
+    bool needsToken() const {
+        return options.token.size() == NVJ_LINK_IPC_AUTH_BYTES;
+    }
+
+    bool trusted(const Client& c) const {
+        return c.gotHello && (!needsToken() || c.authorized);
+    }
+
     void say(const std::string& text) const {
         if (log) {
             log(text);
@@ -150,9 +163,9 @@ struct BridgeServer::Impl {
         NvjLinkIpcHello hello;
         std::memset(&hello, 0, sizeof(hello));
         hello.protocol = static_cast<std::uint16_t>(NVJ_LINK_IPC_VERSION);
-        hello.caps = (options.allowTempo ? NVJ_LINK_IPC_CAP_TEMPO : 0u) | (options.startStop ? NVJ_LINK_IPC_CAP_TRANSPORT : 0u);
+        hello.caps = (options.allowTempo ? NVJ_LINK_IPC_CAP_TEMPO : 0u) | (options.startStop ? NVJ_LINK_IPC_CAP_TRANSPORT : 0u) | (needsToken() ? NVJ_LINK_IPC_CAP_AUTH : 0u);
         hello.quantum = options.quantum;
-        std::strncpy(hello.name, "nyrexvj-link-bridge", sizeof(hello.name) - 1);
+        std::strncpy(hello.name, "nyrexvj-link-bridge " LINK_BRIDGE_VERSION, sizeof(hello.name) - 1);
         std::uint8_t payload[NVJ_LINK_IPC_HELLO_BYTES];
         nvj_link_ipc_encode_hello(payload, &hello);
         queue(c, NVJ_LINK_IPC_HELLO, payload, NVJ_LINK_IPC_HELLO_BYTES);
@@ -228,6 +241,10 @@ struct BridgeServer::Impl {
                 stats.timeoutDrops.fetch_add(1);
                 dropClient("silent for too long", NVJ_LINK_IPC_GOODBYE_TIMEOUT);
             }
+            if (client && needsToken() && !client->authorized) {
+                stats.replacedUnauthorized.fetch_add(1);
+                dropClient("replaced by a new connection before it sent the access token", NVJ_LINK_IPC_GOODBYE_UNAUTHORIZED);
+            }
             if (client) {
                 refuse(handle);
                 continue;
@@ -267,8 +284,23 @@ struct BridgeServer::Impl {
             stats.handshakes.fetch_add(1);
             break;
         }
+        case NVJ_LINK_IPC_AUTH: {
+            if (!c.gotHello || c.authorized || !needsToken()) {
+                break;
+            }
+            const bool same = frame.length == NVJ_LINK_IPC_AUTH_BYTES && nvj_link_ipc_same_token(frame.payload, reinterpret_cast<const std::uint8_t*>(options.token.data()), NVJ_LINK_IPC_AUTH_BYTES);
+            if (!same) {
+                stats.authFailures.fetch_add(1);
+                dropClient("wrong access token", NVJ_LINK_IPC_GOODBYE_UNAUTHORIZED);
+                return;
+            }
+            c.authorized = true;
+            stats.authorized.fetch_add(1);
+            say("client authorized");
+            break;
+        }
         case NVJ_LINK_IPC_SET_QUANTUM: {
-            if (!c.gotHello || frame.length < 8) {
+            if (!trusted(c) || frame.length < 8) {
                 break;
             }
             const double quantum = nvj_link_ipc_get_f64(frame.payload);
@@ -279,7 +311,8 @@ struct BridgeServer::Impl {
             break;
         }
         case NVJ_LINK_IPC_REQUEST_TEMPO: {
-            if (!c.gotHello) {
+            if (!trusted(c)) {
+                stats.tempoRejected.fetch_add(1);
                 break;
             }
             const double bpm = frame.length >= 8 ? nvj_link_ipc_get_f64(frame.payload) : std::nan("");
@@ -294,7 +327,8 @@ struct BridgeServer::Impl {
             break;
         }
         case NVJ_LINK_IPC_REQUEST_PLAYING: {
-            if (!c.gotHello) {
+            if (!trusted(c)) {
+                stats.transportRejected.fetch_add(1);
                 break;
             }
             const bool valid = frame.length >= 1 && frame.payload[0] <= 1;
@@ -440,7 +474,7 @@ struct BridgeServer::Impl {
             now = Clock::now();
             if (client) {
                 if (now >= next) {
-                    if (client->gotHello) {
+                    if (trusted(*client)) {
                         publish();
                     }
                     next += period;
@@ -458,6 +492,9 @@ struct BridgeServer::Impl {
                     } else if (!client->gotHello && since(client->accepted, now) > options.helloSeconds) {
                         stats.timeoutDrops.fetch_add(1);
                         dropClient("no hello in time", NVJ_LINK_IPC_GOODBYE_TIMEOUT);
+                    } else if (needsToken() && !client->authorized && since(client->accepted, now) > options.helloSeconds) {
+                        stats.authFailures.fetch_add(1);
+                        dropClient("no access token in time", NVJ_LINK_IPC_GOODBYE_UNAUTHORIZED);
                     } else if (!client->out.empty() && since(client->lastProgress, now) > kSlowClientSeconds) {
                         stats.timeoutDrops.fetch_add(1);
                         dropClient("not reading", 0);

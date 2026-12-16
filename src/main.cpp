@@ -6,6 +6,8 @@
 #include "bridge_server.hpp"
 
 #include <atomic>
+#include <cstdint>
+#include <cstdlib>
 #include <chrono>
 #include <csignal>
 #include <cstdio>
@@ -40,6 +42,33 @@ BOOL WINAPI handleConsole(DWORD) {
     return TRUE;
 }
 #endif
+
+bool readToken(std::string& token, std::string& error) {
+    token.clear();
+#if defined(_WIN32)
+    char buffer[2 * NVJ_LINK_IPC_AUTH_BYTES + 8];
+    const DWORD length = GetEnvironmentVariableA(NVJ_LINK_IPC_TOKEN_ENV, buffer, static_cast<DWORD>(sizeof(buffer)));
+    if (length == 0) {
+        return true;
+    }
+    const std::string text = length < sizeof(buffer) ? std::string(buffer, length) : std::string();
+    SetEnvironmentVariableA(NVJ_LINK_IPC_TOKEN_ENV, nullptr);
+#else
+    const char* value = std::getenv(NVJ_LINK_IPC_TOKEN_ENV);
+    if (value == nullptr || value[0] == '\0') {
+        return true;
+    }
+    const std::string text = value;
+    ::unsetenv(NVJ_LINK_IPC_TOKEN_ENV);
+#endif
+    std::uint8_t raw[NVJ_LINK_IPC_AUTH_BYTES];
+    if (!nvj_link_ipc_parse_token(text.c_str(), raw)) {
+        error = std::string("The access token in ") + NVJ_LINK_IPC_TOKEN_ENV + " must be 64 hexadecimal digits";
+        return false;
+    }
+    token.assign(reinterpret_cast<const char*>(raw), sizeof(raw));
+    return true;
+}
 
 const char* licenseText() {
     return "nyrexvj-link-bridge " LINK_BRIDGE_VERSION "\n"
@@ -81,6 +110,12 @@ int main(int argc, char** argv) {
         return 0;
     }
 
+    std::string token;
+    if (!readToken(token, error)) {
+        std::fprintf(stderr, "nyrexvj-link-bridge: %s\n", error.c_str());
+        return 2;
+    }
+
     std::signal(SIGINT, handleSignal);
     std::signal(SIGTERM, handleSignal);
 #if defined(_WIN32)
@@ -94,6 +129,7 @@ int main(int argc, char** argv) {
     serverOptions.quantum = static_cast<double>(options.quantum);
     serverOptions.allowTempo = options.allowTempo;
     serverOptions.startStop = options.startStop;
+    serverOptions.token = token;
     const bool quiet = options.quiet;
     linkbridge::BridgeServer server(*backend, serverOptions, [quiet](const std::string& text) {
         if (!quiet) {
@@ -105,7 +141,7 @@ int main(int argc, char** argv) {
         return 3;
     }
     if (!quiet) {
-        std::fprintf(stderr, "nyrexvj-link-bridge %s: GPL v2 or later, see --license. Listening on 127.0.0.1:%d, tempo changes %s, start/stop %s.\n", LINK_BRIDGE_VERSION, server.port(), options.allowTempo ? "allowed" : "not allowed", options.startStop ? "on" : "off");
+        std::fprintf(stderr, "nyrexvj-link-bridge %s: GPL v2 or later, see --license. Listening on 127.0.0.1:%d, tempo changes %s, start/stop %s, access token %s.\n", LINK_BRIDGE_VERSION, server.port(), options.allowTempo ? "allowed" : "not allowed", options.startStop ? "on" : "off", token.empty() ? "not required" : "required");
     }
     while (!gStop.load()) {
         std::this_thread::sleep_for(std::chrono::milliseconds(50));

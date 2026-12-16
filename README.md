@@ -54,6 +54,12 @@ nyrexvj-link-bridge [--port N] [--quantum N] [--tempo BPM] [--allow-tempo] [--st
 | `--quiet` | Print only errors |
 | `--version`, `--license`, `--help` | Information, then exit |
 
-Without `--allow-tempo` and `--start-stop` the bridge only listens. It accepts one client at a time and listens on the loopback interface only. There is no password: every program on the same computer can connect to it.
+Without `--allow-tempo` and `--start-stop` the bridge only listens. It accepts one client at a time and listens on the loopback interface only.
+
+When NyrexVJ starts the bridge, it gives it a random access token through the environment variable `NYREXVJ_LINK_BRIDGE_TOKEN`. Then only a client with this token gets states and may change the quantum, the tempo or the transport ([docs/PROTOCOL.md](docs/PROTOCOL.md), access token). Started by hand without the variable, there is no password: every program on the same computer can connect.
+
+## Platforms
+
+Releases have programs for Windows x64, Linux x64 and macOS (one universal program for Apple silicon and Intel, macOS 11 or newer, signed ad hoc and not notarized). The macOS program is built and its two architectures are checked in CI; it was not run on a Mac by the maintainer. A program downloaded by a browser on macOS gets the quarantine flag and has to be allowed once in System Settings; the download through NyrexVJ does not set it.
 
 Exit codes: 0 normal, 2 wrong options, 3 the port could not be opened.

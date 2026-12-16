@@ -22,6 +22,9 @@ jobs:
           - os: windows-2022
             platform: windows-x64
             program: build/Release/nyrexvj-link-bridge.exe
+          - os: macos-14
+            platform: macos-universal
+            program: build/nyrexvj-link-bridge
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -42,13 +45,26 @@ jobs:
 
       - name: Configure
         shell: bash
-        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
+        run: |
+          extra=()
+          if [[ "${{ runner.os }}" == "macOS" ]]; then
+            extra=(-DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0)
+          fi
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded "${extra[@]}"
 
       - name: Build
         run: cmake --build build --config Release --parallel
 
       - name: Test
         run: ctest --test-dir build -C Release --output-on-failure
+
+      - name: Check the macOS program
+        if: runner.os == 'macOS'
+        run: |
+          lipo -info "${{ matrix.program }}"
+          lipo "${{ matrix.program }}" -verify_arch arm64 x86_64
+          codesign --force --sign - "${{ matrix.program }}"
+          codesign --verify "${{ matrix.program }}"
 
       - name: Package
         shell: bash
@@ -77,7 +93,7 @@ jobs:
 
   release:
     needs: build
-    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    if: ${{ !cancelled() && github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) }}
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
@@ -108,11 +124,32 @@ jobs:
       - name: Source archive and checksums
         if: steps.plan.outputs.publish == 'true'
         run: |
-          name=nyrexvj-link-bridge-${{ steps.plan.outputs.version }}-source
+          version=${{ steps.plan.outputs.version }}
+          for platform in linux-x64 windows-x64; do
+            test -f "artifacts/nyrexvj-link-bridge-$version-$platform.zip" || { echo "The $platform build is missing"; exit 1; }
+          done
+          name=nyrexvj-link-bridge-$version-source
           tar --exclude=.git --exclude=artifacts --transform "s,^\.,$name," -czf "artifacts/$name.tar.gz" .
           cd artifacts
           sha256sum *.zip *.tar.gz > SHA256SUMS.txt
           cat SHA256SUMS.txt
+
+      - name: Release index
+        if: steps.plan.outputs.publish == 'true'
+        env:
+          LINK_BRIDGE_SIGNING_KEY: ${{ secrets.LINK_BRIDGE_SIGNING_KEY }}
+        run: |
+          python3 scripts/release_index.py --version "${{ steps.plan.outputs.version }}" --folder artifacts --header protocol/nyrexvj_link_ipc.h --out artifacts/bridge-index.json
+          cat artifacts/bridge-index.json
+          if [[ -n "$LINK_BRIDGE_SIGNING_KEY" ]]; then
+            umask 077
+            printf '%s\n' "$LINK_BRIDGE_SIGNING_KEY" > "$RUNNER_TEMP/signing.pem"
+            openssl pkeyutl -sign -inkey "$RUNNER_TEMP/signing.pem" -rawin -in artifacts/bridge-index.json -out artifacts/bridge-index.json.sig
+            rm -f "$RUNNER_TEMP/signing.pem"
+            openssl pkeyutl -verify -pubin -inkey keys/release-signing.pub -rawin -in artifacts/bridge-index.json -sigfile artifacts/bridge-index.json.sig
+          else
+            echo "No signing key, the index is published without a signature and NyrexVJ will not offer this version as an update"
+          fi
 
       - name: Release
         if: steps.plan.outputs.publish == 'true'

@@ -21,6 +21,7 @@ struct ServerOptions {
     double publishHz = static_cast<double>(NVJ_LINK_IPC_STATE_RATE_HZ);
     double clientSilenceSeconds = 5.0;
     double helloSeconds = 2.0;
+    std::string token;
 };
 
 struct ServerStats {
@@ -37,6 +38,9 @@ struct ServerStats {
     std::atomic<unsigned long long> protocolDrops{0};
     std::atomic<unsigned long long> timeoutDrops{0};
     std::atomic<unsigned long long> floodDrops{0};
+    std::atomic<unsigned long long> authorized{0};
+    std::atomic<unsigned long long> authFailures{0};
+    std::atomic<unsigned long long> replacedUnauthorized{0};
 };
 
 class BridgeServer {
