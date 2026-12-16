@@ -1,0 +1,39 @@
+name: attach-signature
+
+on:
+  push:
+    branches: [main]
+    paths: ['signatures/**']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  attach:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check and attach signatures made outside CI
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          shopt -s nullglob
+          for sig in signatures/*/bridge-index.json.sig; do
+            version=$(basename "$(dirname "$sig")")
+            tag=v$version
+            if ! gh release view "$tag" > /dev/null 2>&1; then
+              echo "No release $tag, skipped"
+              continue
+            fi
+            if gh release view "$tag" --json assets --jq '.assets[].name' | grep -qx 'bridge-index.json.sig'; then
+              echo "$tag has a signature already"
+              continue
+            fi
+            rm -rf check && mkdir check
+            gh release download "$tag" --pattern bridge-index.json --dir check
+            openssl pkeyutl -verify -pubin -inkey keys/release-signing.pub -rawin -in check/bridge-index.json -sigfile "$sig"
+            gh release upload "$tag" "$sig"
+            echo "Attached the signature to $tag"
+          done
